@@ -145,6 +145,7 @@ class InvoiceIn(BaseModel):
     lpo_no: str = ""
     customer: CustomerIn
     items: List[InvoiceItemIn] = []
+    total: Optional[float] = None
     gross_total: float = 0
     discount: float = 0
     vat_total: float = 0
@@ -168,8 +169,8 @@ class SettingsModel(BaseModel):
     ]
     bank_name: str = "Abu Dhabi Commercial Bank PJSC"
     account_title: str = "ANSARY FURNITURE"
-    account_number: str = "12330553820001"
-    iban: str = "AE020300123305538200001"
+    account_number: str = ""
+    iban: str = ""
     currency: str = "AED"
     branch: str = "IBD - Al Jurf Branch"
     swift_code: str = "ADCBAEAA"

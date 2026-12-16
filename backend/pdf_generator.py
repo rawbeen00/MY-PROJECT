@@ -7,7 +7,7 @@ from reportlab.lib.units import mm
 from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
-from reportlab.platypus import Paragraph, Table, TableStyle
+from reportlab.platypus import Paragraph
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 
@@ -51,7 +51,6 @@ def _truncate_to_width(c, text: str, max_w: float, font: str = "Helvetica", size
     if c.stringWidth(text, font, size) <= max_w:
         return text
     ell = "…"
-    # binary search for fit
     lo, hi = 0, len(text)
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -76,7 +75,6 @@ def _wrap_text(c, text: str, max_w: float, font: str = "Helvetica", size: int = 
             if cur:
                 lines.append(cur)
                 cur = ""
-            # hard-break very long single words
             while c.stringWidth(w, font, size) > max_w and len(w) > 1:
                 k = len(w)
                 while k > 1 and c.stringWidth(w[:k], font, size) > max_w:
@@ -95,11 +93,9 @@ def _draw_truncated(c, x: float, y: float, text: str, max_w: float, font: str = 
 
 def _draw_logo(c: canvas.Canvas, x: float, y: float, w: float = 40 * mm) -> None:
     """Draw an SVG-like Ansary Furniture roof logo using primitives."""
-    # roof triangle
     c.setFillColor(colors.black)
     c.setStrokeColor(colors.black)
     c.setLineWidth(2)
-    # Outer roof
     p = c.beginPath()
     p.moveTo(x, y)
     p.lineTo(x + w / 2, y + w * 0.45)
@@ -109,18 +105,15 @@ def _draw_logo(c: canvas.Canvas, x: float, y: float, w: float = 40 * mm) -> None
     p.lineTo(x + w * 0.08, y)
     p.close()
     c.drawPath(p, stroke=0, fill=1)
-    # Orange window block under the roof
     c.setFillColor(ORANGE)
     bw = w * 0.30
     bx = x + (w - bw) / 2
     by = y - w * 0.05
     c.rect(bx, by, bw, w * 0.22, stroke=0, fill=1)
-    # window mullions (white cross)
     c.setStrokeColor(colors.white)
     c.setLineWidth(2)
     c.line(bx + bw / 2, by, bx + bw / 2, by + w * 0.22)
     c.line(bx, by + w * 0.11, bx + bw, by + w * 0.11)
-    # Title text
     c.setFillColor(ORANGE)
     c.setFont("Helvetica-Bold", 11)
     c.drawCentredString(x + w / 2, y - w * 0.13, "ANSARY FURNITURE")
@@ -167,34 +160,40 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
     c.setFont("Helvetica-Bold", 18)
     c.drawCentredString(bx + badge_w / 2, by + 3.5 * mm, "TAX INVOICE")
 
-    # TRN below the badge
     c.setFillColor(colors.black)
     c.setFont("Helvetica-Bold", 12)
     c.drawCentredString(bx + badge_w / 2, by - 5 * mm, f"TRN: {settings.get('trn','')}")
-    # Address line
     c.setFont("Helvetica", 8.5)
     c.drawCentredString(width / 2, by - 10 * mm, f"Address: {settings.get('address','')}")
     c.drawCentredString(width / 2, by - 13.5 * mm, f"E-mail: {settings.get('email','')}")
 
-    # Right side websites
     c.setFont("Helvetica", 8)
     c.setFillColor(colors.black)
     rx = R
     ry = top - 10 * mm
-    c.drawRightString(rx, ry, f"{settings.get('website','')} - {settings.get('phone','')}")
+    contact_line = " - ".join(
+        value for value in (
+            str(settings.get("website") or "").strip(),
+            str(settings.get("phone") or "").strip(),
+        )
+        if value
+    )
+    if contact_line:
+        c.drawRightString(rx, ry, contact_line)
     for i, ws in enumerate(settings.get("extra_websites", [])):
         c.drawRightString(rx, ry - (i + 1) * 4.5 * mm, ws)
 
     # ---------- CUSTOMER + INVOICE DETAILS BLOCK ----------
-    # Align both blocks: same header height, same total body height.
     cust_y_top = by - 20 * mm
     header_h = 6 * mm
     cust = invoice.get("customer", {})
+    full_address = cust.get("address", "")
+
     cust_rows = [
         ("Customer TRN:", cust.get("customer_trn", "")),
         ("To M/s:", cust.get("contact_person", "")),
         ("Company Name:", cust.get("company_name", "")),
-        ("Address:", cust.get("address", "")),
+        ("Address:", full_address),
         ("Ph. No.:", cust.get("phone", "")),
         ("E-mail:", cust.get("email", "")),
     ]
@@ -204,10 +203,13 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         ("D.O./NO.:", invoice.get("do_no", "")),
         ("L.P.O. NO.:", invoice.get("lpo_no", "")),
     ]
+
     cust_box_w = 110 * mm
     label_w = 32 * mm
+    value_x = L + label_w + 2 * mm
     value_w = cust_box_w - label_w - 4 * mm
-    address = str(cust.get("address", "") or "").strip()
+
+    address = str(full_address or "").strip()
     address_font_size = 8.5
     address_lines = _wrap_text(c, address, value_w, "Helvetica", address_font_size)
     while len(address_lines) > 2 and address_font_size > 7:
@@ -215,40 +217,57 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         address_lines = _wrap_text(c, address, value_w, "Helvetica", address_font_size)
 
     address_line_step = 4 * mm
-    address_row_h = max(12 * mm, (len(address_lines) - 1) * address_line_step + 8 * mm)
-    cust_row_heights = [6 * mm, 6 * mm, 6 * mm, address_row_h, 6 * mm, 6 * mm]
+    address_row_h = max(14 * mm, (len(address_lines) - 1) * address_line_step + 8 * mm)
+    cust_row_heights = [
+        7 * mm,    # Customer TRN
+        7 * mm,    # To M/s
+        7 * mm,    # Company Name
+        address_row_h,
+        7 * mm,    # Ph. No.
+        7 * mm,    # E-mail
+    ]
     cust_body_h = sum(cust_row_heights)
-    meta_row_h = cust_body_h / len(meta_rows)
+
     body_top = cust_y_top - header_h
     body_bot = body_top - cust_body_h
 
     # --- Left: Customer Details ---
-    # Header bar
     c.setFillColor(ORANGE)
     c.rect(L, body_top, cust_box_w, header_h, stroke=0, fill=1)
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 11)
-    c.drawCentredString(L + cust_box_w / 2, body_top + 1.8 * mm, "Customer Details:")
-    # Body outer box
+    c.drawCentredString(
+        L + cust_box_w / 2,
+        body_top + 1.8 * mm,
+        "Customer Details:"
+    )
+
     c.setStrokeColor(colors.black)
     c.setLineWidth(0.7)
     c.rect(L, body_bot, cust_box_w, cust_body_h, stroke=1, fill=0)
+
     row_bottom = body_top
     for i, (k, v) in enumerate(cust_rows):
         row_h = cust_row_heights[i]
         row_bottom -= row_h
         y = row_bottom
+
         c.setFillColor(colors.HexColor("#F5F5F5"))
         c.rect(L, y, label_w, row_h, stroke=0, fill=1)
+
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.4)
         c.line(L + label_w, y, L + label_w, y + row_h)
+
         if i < len(cust_rows) - 1:
             c.line(L, y, L + cust_box_w, y)
+
         c.setFillColor(colors.black)
         c.setFont("Helvetica-Bold", 9)
         c.drawString(L + 1.5 * mm, y + row_h / 2 - 1.2 * mm, k)
-        value_x = L + label_w + 2 * mm
+        # Value
+        c.setFont("Helvetica", 9)
+
         if i == 3:
             c.setFont("Helvetica", address_font_size)
             center_y = y + row_h / 2
@@ -256,30 +275,31 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
             for line_index, line in enumerate(address_lines):
                 line_y = center_y + line_offset - line_index * address_line_step - 1.2 * mm
                 c.drawString(value_x, line_y, line)
+
         else:
             c.setFont("Helvetica", 9)
-            _draw_truncated(c, value_x, y + row_h / 2 - 1.2 * mm, str(v), value_w, "Helvetica", 9)
 
-    # --- Right: Invoice meta (same total height as Customer block) ---
+            c.drawString(
+                value_x,
+                y + row_h / 2 - 1.2 * mm,
+                str(v or "")
+            )
+
+    # --- Right: Invoice meta ---
     meta_x = L + 120 * mm
     meta_w = R - meta_x
-    # No top header bar — the orange labels themselves act as headers
-    # Outer box for the whole meta block, height = header_h + cust_body_h to align bottoms
     meta_total_h = header_h + cust_body_h
     c.setStrokeColor(colors.black)
     c.setLineWidth(0.7)
     c.rect(meta_x, body_bot, meta_w, meta_total_h, stroke=1, fill=0)
-    # Distribute the meta rows over the full meta_total_h
     full_row_h = meta_total_h / len(meta_rows)
     for i, (k, v) in enumerate(meta_rows):
         y = cust_y_top - (i + 1) * full_row_h
-        # left orange label cell
         c.setFillColor(ORANGE)
         c.rect(meta_x, y, meta_w * 0.5, full_row_h, stroke=0, fill=1)
         c.setFillColor(colors.white)
         c.setFont("Helvetica-Bold", 9)
         c.drawString(meta_x + 2 * mm, y + full_row_h / 2 - 1.2 * mm, k)
-        # right value cell border
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.4)
         c.line(meta_x + meta_w * 0.5, y, meta_x + meta_w * 0.5, y + full_row_h)
@@ -292,11 +312,10 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
 
     # ---------- ITEMS TABLE ----------
     table_top = body_bot - 6 * mm
-    headers = ["S.NO.", "DESCRIPTION", "QTY", "UNIT", "Unit Price", "Total Exct. VAT", "Unit VAT 5%", "Total Incl. VAT"]
-    col_widths = [12 * mm, 60 * mm, 12 * mm, 14 * mm, 20 * mm, 26 * mm, 20 * mm, 26 * mm]
+    headers = ["S.NO.", "DESCRIPTION", "QTY", "UNIT", "Unit Price", "Total Excl. VAT", "Unit VAT 5%", "Total Incl. VAT"]
+    col_widths = [12 * mm, 56 * mm, 12 * mm, 14 * mm, 20 * mm, 26 * mm, 20 * mm, 26 * mm]
     table_width = sum(col_widths)
 
-    # Headers
     c.setFillColor(ORANGE)
     c.rect(L, table_top - 7 * mm, table_width, 7 * mm, stroke=0, fill=1)
     c.setFillColor(colors.white)
@@ -306,14 +325,12 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         c.drawCentredString(x + col_widths[i] / 2, table_top - 4.8 * mm, h)
         x += col_widths[i]
 
-    # Rows — pad to at least 12 visual rows for consistency.
     items = invoice.get("items", [])
     min_rows = 12
     base_row_h = 6 * mm
     line_h = 3.6 * mm
-    desc_w = col_widths[1] - 3 * mm  # padding both sides
+    desc_w = col_widths[1] - 3 * mm
 
-    # Pre-compute description wraps for each item to know per-row heights
     item_lines = []
     for it in items:
         lines = _wrap_text(c, it.get("description", ""), desc_w, "Helvetica", 9)
@@ -327,11 +344,9 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         row_h = max(base_row_h, len(lines) * line_h + 2 * mm)
         y -= row_h
         rendered += 1
-        # alternating row shading
         if r % 2 == 0:
             c.setFillColor(colors.HexColor("#FAFAFA"))
             c.rect(L, y, table_width, row_h, stroke=0, fill=1)
-        # outer + inner borders
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.4)
         c.rect(L, y, table_width, row_h, stroke=1, fill=0)
@@ -346,7 +361,7 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         vat_amt = qty * price * (vat_pct / 100)
         cells = [
             str(r + 1),
-            None,  # description handled separately (multi-line)
+            None,
             _fmt(qty) if qty else "",
             str(it.get("unit", "")),
             _fmt(price) if price else "",
@@ -358,7 +373,6 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         cx = L
         for i, val in enumerate(cells):
             if i == 1:
-                # Multi-line description, top-aligned
                 ldx = cx + 1.5 * mm
                 ldy = y + row_h - 3.2 * mm
                 for ln in lines:
@@ -370,7 +384,6 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
                 avail_w = col_widths[i] - 2 * pad
                 shown = _truncate_to_width(c, str(val), avail_w, "Helvetica", 9)
                 tx = cx + col_widths[i] - pad if align == "right" else cx + col_widths[i] / 2
-                # vertically centered for non-description cells
                 vy = y + (row_h - 3 * mm) / 2
                 if align == "center":
                     c.drawCentredString(tx, vy, shown)
@@ -378,7 +391,6 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
                     c.drawRightString(tx, vy, shown)
             cx += col_widths[i]
 
-    # Padding empty rows to fill the visual minimum
     pad_rows = max(0, min_rows - rendered)
     for k in range(pad_rows):
         y -= base_row_h
@@ -393,14 +405,12 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
             cx_b += w
             c.line(cx_b, y, cx_b, y + base_row_h)
 
-    # ---------- TOTALS + WORDS + BANK ----------
+    # ---------- TOTALS ----------
     totals_top = y - 4 * mm
-    # Net total in Words label
     c.setFont("Helvetica-Bold", 9.5)
     c.setFillColor(colors.black)
     c.drawString(L, totals_top, "Net Total in Words:")
-    # Word-wrap the amount-in-words to fit available width (left of totals box)
-    words_max_w = 95 * mm  # totals box starts at L + 100mm
+    words_max_w = 95 * mm
     words_text = invoice.get("amount_words", "ZERO DIRHAMS ONLY")
     c.setFont("Helvetica-Bold", 9.5)
     parts = words_text.split(" ")
@@ -415,16 +425,22 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
             cur = w
     if cur:
         lines.append(cur)
-    for li, line in enumerate(lines[:2]):  # max 2 lines to avoid pushing bank details
+    for li, line in enumerate(lines[:2]):
         c.drawString(L, totals_top - 5 * mm - li * 4.5 * mm, line)
 
-    # Totals box (right)
     tx = L + 100 * mm
     tw = R - tx
+    discount = float(invoice.get("discount", 0) or 0)
+    total_amount = invoice.get("total")
+    if total_amount is None:
+        total_amount = invoice.get("gross_total", 0)
+    gross_amount = max(float(total_amount or 0) - discount, 0)
+
     rows_t = [
-        ("Gross Total (AED)", _fmt(invoice.get("gross_total", 0)), False),
-        ("Discount", _fmt(invoice.get("discount", 0)), False),
-        ("VAT 5% Included (AED)", _fmt(invoice.get("vat_total", 0)), False),
+        ("Total (AED)", _fmt(total_amount), False),
+        ("Discount", _fmt(discount), False),
+        ("Gross Total (AED)", _fmt(gross_amount), False),
+        ("VAT 5% (AED)", _fmt(invoice.get("vat_total", 0)), False),
         ("NET TOTAL (AED)", _fmt(invoice.get("net_total", 0)), True),
     ]
     th = 6.5 * mm
@@ -464,7 +480,6 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         c.setFont("Helvetica", 8.5)
         c.drawString(L + 30 * mm, by_, str(v))
 
-    # Receiver's Sign + Authorized Signature
     sign_y = bank_top - 38 * mm
     c.setFont("Helvetica-Bold", 9)
     c.drawString(L, sign_y, "RECEIVER'S SIGN: ____________________________________")
@@ -479,7 +494,6 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
     c.drawRightString(R, sign_y - 6 * mm, "Authorized Signature & Stamp")
     c.line(R - 60 * mm, sign_y - 2 * mm, R, sign_y - 2 * mm)
 
-    # Place uploaded signature and stamp above the signature line if present
     sig_file = _asset_path(settings.get("signature_url", ""))
     stamp_file = _asset_path(settings.get("stamp_url", ""))
     try:
@@ -501,8 +515,6 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         print("PDF image error:", repr(e))
         pass
 
-
-    # Footer page number
     c.setFont("Helvetica", 7)
     c.setFillColor(colors.grey)
     c.drawRightString(R, 8 * mm, "Page 1 of 1")

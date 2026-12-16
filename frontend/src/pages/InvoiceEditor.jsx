@@ -115,8 +115,9 @@ export default function InvoiceEditor() {
     lpo_no: lpoNo,
     customer,
     items: items.map(recalcRow),
+    total: totals.total,
     gross_total: totals.gross_total,
-    discount: parseFloat(discount) || 0,
+    discount: totals.discount_total,
     vat_total: totals.vat_total,
     net_total: totals.net_total,
     amount_words: amountWords,
@@ -184,10 +185,18 @@ const printPdf = async () => {
       URL.revokeObjectURL(url);
 
       toast.success("✅ PDF downloaded successfully");
+
     } else {
+      // Build the preview payload BEFORE sending the request
+      const payload = buildPayload();
+
+      console.log("========== PDF PAYLOAD ==========");
+      console.log(JSON.stringify(payload, null, 2));
+      console.log("================================");
+
       const res = await api.post(
         "/invoices/preview-pdf",
-        buildPayload(),
+        payload,
         {
           responseType: "blob",
         }
@@ -210,8 +219,10 @@ const printPdf = async () => {
 
       toast.success("✅ Preview downloaded");
     }
+
   } catch (err) {
-    console.error(err);
+    console.error("PDF ERROR:", err);
+    console.error("SERVER RESPONSE:", err.response?.data);
     toast.error("PDF generation failed");
   }
 };
@@ -377,8 +388,9 @@ const printPdf = async () => {
                 <input data-testid="discount-input" className="af-input max-w-[200px]" type="number" min="0" step="any" value={discount} onChange={(e) => setDiscount(e.target.value)} />
               </div>
               <div className="space-y-2">
+                <div className="af-totals-row"><span>Total</span><span data-testid="total">AED {fmtAED(totals.total)}</span></div>
+                <div className="af-totals-row"><span>Discount</span><span data-testid="discount-total">AED {fmtAED(totals.discount_total)}</span></div>
                 <div className="af-totals-row"><span>Gross Total</span><span data-testid="gross-total">AED {fmtAED(totals.gross_total)}</span></div>
-                <div className="af-totals-row"><span>Discount</span><span>AED {fmtAED(discount)}</span></div>
                 <div className="af-totals-row"><span>VAT 5%</span><span data-testid="vat-total">AED {fmtAED(totals.vat_total)}</span></div>
                 <div className="af-totals-row highlight"><span>NET TOTAL</span><span data-testid="net-total">AED {fmtAED(totals.net_total)}</span></div>
               </div>
