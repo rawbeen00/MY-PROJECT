@@ -217,7 +217,7 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         address_lines = _wrap_text(c, address, value_w, "Helvetica", address_font_size)
 
     address_line_step = 4 * mm
-    address_row_h = max(14 * mm, (len(address_lines) - 1) * address_line_step + 8 * mm)
+    address_row_h = 7 * mm + max(0, len(address_lines) - 1) * address_line_step
     cust_row_heights = [
         7 * mm,    # Customer TRN
         7 * mm,    # To M/s
