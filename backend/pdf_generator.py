@@ -6,6 +6,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph
 from reportlab.lib.styles import ParagraphStyle
@@ -44,23 +45,6 @@ def _fmt(n: float) -> str:
         return "0.00"
 
 
-def _truncate_to_width(c, text: str, max_w: float, font: str = "Helvetica", size: int = 9) -> str:
-    """Return text truncated with an ellipsis so it fits inside max_w."""
-    if not text:
-        return ""
-    if c.stringWidth(text, font, size) <= max_w:
-        return text
-    ell = "…"
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if c.stringWidth(text[:mid] + ell, font, size) <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return (text[:lo] + ell) if lo > 0 else ell
-
-
 def _wrap_text(c, text: str, max_w: float, font: str = "Helvetica", size: int = 9):
     """Word-wrap text into a list of lines that each fit within max_w."""
     if not text:
@@ -87,8 +71,97 @@ def _wrap_text(c, text: str, max_w: float, font: str = "Helvetica", size: int = 
     return lines or [""]
 
 
-def _draw_truncated(c, x: float, y: float, text: str, max_w: float, font: str = "Helvetica", size: int = 9):
-    c.drawString(x, y, _truncate_to_width(c, text, max_w, font, size))
+def _fit_text_layout(
+    c,
+    text: str,
+    max_w: float,
+    font: str = "Helvetica",
+    max_size: float = 9,
+    min_size: float = 7,
+    preferred_lines: int = 1,
+):
+    text = str(text or "").strip()
+    if not text:
+        return {"font": font, "size": max_size, "lines": []}
+
+    size = max_size
+    while True:
+        lines = _wrap_text(c, text, max_w, font, size)
+        if len(lines) <= preferred_lines or size <= min_size:
+            return {"font": font, "size": size, "lines": lines}
+        size = max(min_size, size - 0.5)
+
+
+def _text_line_step(layout: dict) -> float:
+    return layout["size"] * 1.2
+
+
+def _text_height(layout: dict, vertical_padding: float = 1 * mm) -> float:
+    if not layout["lines"]:
+        return 0
+    return len(layout["lines"]) * _text_line_step(layout) + 2 * vertical_padding
+
+
+def _text_content_height(layout: dict) -> float:
+    if not layout["lines"]:
+        return 0
+    size = layout["size"]
+    ascent = pdfmetrics.getAscent(layout["font"]) * size / 1000
+    descent = pdfmetrics.getDescent(layout["font"]) * size / 1000
+    return ascent - descent + (len(layout["lines"]) - 1) * _text_line_step(layout)
+
+
+def _draw_text_layout(
+    c,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    layout: dict,
+    align: str = "left",
+):
+    lines = layout["lines"]
+    if not lines:
+        return
+
+    font = layout["font"]
+    size = layout["size"]
+    ascent = pdfmetrics.getAscent(font) * size / 1000
+    descent = pdfmetrics.getDescent(font) * size / 1000
+    leading = _text_line_step(layout)
+    block_height = ascent - descent + (len(lines) - 1) * leading
+    baseline = y + (height + block_height) / 2 - ascent
+
+    c.setFont(font, size)
+    for index, line in enumerate(lines):
+        line_width = c.stringWidth(line, font, size)
+        if align == "center":
+            line_x = x + (width - line_width) / 2
+        elif align == "right":
+            line_x = x + width - line_width
+        else:
+            line_x = x
+        c.drawString(line_x, baseline - index * leading, line)
+
+
+def _draw_text_block(c, x: float, first_baseline: float, width: float, layout: dict):
+    if not layout["lines"]:
+        return
+    size = layout["size"]
+    descent = pdfmetrics.getDescent(layout["font"]) * size / 1000
+    box_bottom = (
+        first_baseline
+        + descent
+        - (len(layout["lines"]) - 1) * _text_line_step(layout)
+    )
+    _draw_text_layout(
+        c,
+        x,
+        box_bottom,
+        width,
+        _text_content_height(layout),
+        layout,
+    )
 
 
 def _draw_logo(c: canvas.Canvas, x: float, y: float, w: float = 40 * mm) -> None:
@@ -209,26 +282,71 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
     value_x = L + label_w + 2 * mm
     value_w = cust_box_w - label_w - 4 * mm
 
-    address = str(full_address or "").strip()
-    address_font_size = 8.5
-    address_lines = _wrap_text(c, address, value_w, "Helvetica", address_font_size)
-    while len(address_lines) > 2 and address_font_size > 7:
-        address_font_size = max(7, address_font_size - 0.5)
-        address_lines = _wrap_text(c, address, value_w, "Helvetica", address_font_size)
-
-    address_line_step = 4 * mm
-    address_row_h = 7 * mm + max(0, len(address_lines) - 1) * address_line_step
-    cust_row_heights = [
-        7 * mm,    # Customer TRN
-        7 * mm,    # To M/s
-        7 * mm,    # Company Name
-        address_row_h,
-        7 * mm,    # Ph. No.
-        7 * mm,    # E-mail
-    ]
-    cust_body_h = sum(cust_row_heights)
+    cust_value_layouts = []
+    cust_label_layouts = []
+    cust_row_heights = []
+    for i, (key, value) in enumerate(cust_rows):
+        value_layout = _fit_text_layout(
+            c,
+            value,
+            value_w,
+            "Helvetica",
+            max_size=8.5 if i == 3 else 9,
+            min_size=8,
+            preferred_lines=3,
+        )
+        label_layout = _fit_text_layout(
+            c,
+            key,
+            label_w - 3 * mm,
+            "Helvetica-Bold",
+            max_size=9,
+            min_size=8,
+        )
+        cust_value_layouts.append(value_layout)
+        cust_label_layouts.append(label_layout)
+        cust_row_heights.append(
+            max(
+                7 * mm,
+                _text_height(value_layout),
+                _text_height(label_layout),
+            )
+        )
 
     body_top = cust_y_top - header_h
+    meta_x = L + 120 * mm
+    meta_w = R - meta_x
+    meta_key_w = meta_w * 0.5 - 4 * mm
+    meta_value_x = meta_x + meta_w * 0.5 + 2 * mm
+    meta_value_w = meta_w * 0.5 - 4 * mm
+    meta_key_layouts = []
+    meta_value_layouts = []
+    meta_row_heights = []
+    for key, value in meta_rows:
+        key_layout = _fit_text_layout(
+            c, key, meta_key_w, "Helvetica-Bold", max_size=9, min_size=8
+        )
+        value_layout = _fit_text_layout(
+            c,
+            value,
+            meta_value_w,
+            "Helvetica",
+            max_size=9,
+            min_size=8,
+            preferred_lines=3,
+        )
+        meta_key_layouts.append(key_layout)
+        meta_value_layouts.append(value_layout)
+        meta_row_heights.append(
+            max(7 * mm, _text_height(key_layout), _text_height(value_layout))
+        )
+
+    cust_body_h = max(sum(cust_row_heights), sum(meta_row_heights) - header_h)
+    cust_extra_per_row = (cust_body_h - sum(cust_row_heights)) / len(cust_rows)
+    cust_row_heights = [row_h + cust_extra_per_row for row_h in cust_row_heights]
+    meta_total_h = header_h + cust_body_h
+    meta_extra_per_row = (meta_total_h - sum(meta_row_heights)) / len(meta_rows)
+    meta_row_heights = [row_h + meta_extra_per_row for row_h in meta_row_heights]
     body_bot = body_top - cust_body_h
 
     # --- Left: Customer Details ---
@@ -263,87 +381,301 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
             c.line(L, y, L + cust_box_w, y)
 
         c.setFillColor(colors.black)
-        c.setFont("Helvetica-Bold", 9)
-        c.drawString(L + 1.5 * mm, y + row_h / 2 - 1.2 * mm, k)
-        # Value
-        c.setFont("Helvetica", 9)
-
-        if i == 3:
-            c.setFont("Helvetica", address_font_size)
-            center_y = y + row_h / 2
-            line_offset = (len(address_lines) - 1) * address_line_step / 2
-            for line_index, line in enumerate(address_lines):
-                line_y = center_y + line_offset - line_index * address_line_step - 1.2 * mm
-                c.drawString(value_x, line_y, line)
-
-        else:
-            c.setFont("Helvetica", 9)
-
-            c.drawString(
-                value_x,
-                y + row_h / 2 - 1.2 * mm,
-                str(v or "")
-            )
+        _draw_text_layout(
+            c,
+            L + 1.5 * mm,
+            y,
+            label_w - 3 * mm,
+            row_h,
+            cust_label_layouts[i],
+        )
+        _draw_text_layout(c, value_x, y, value_w, row_h, cust_value_layouts[i])
 
     # --- Right: Invoice meta ---
-    meta_x = L + 120 * mm
-    meta_w = R - meta_x
-    meta_total_h = header_h + cust_body_h
     c.setStrokeColor(colors.black)
     c.setLineWidth(0.7)
-    c.rect(meta_x, body_bot, meta_w, meta_total_h, stroke=1, fill=0)
-    full_row_h = meta_total_h / len(meta_rows)
+    meta_bottom = cust_y_top - meta_total_h
+    c.rect(meta_x, meta_bottom, meta_w, meta_total_h, stroke=1, fill=0)
+    row_top = cust_y_top
     for i, (k, v) in enumerate(meta_rows):
-        y = cust_y_top - (i + 1) * full_row_h
+        row_h = meta_row_heights[i]
+        y = row_top - row_h
         c.setFillColor(ORANGE)
-        c.rect(meta_x, y, meta_w * 0.5, full_row_h, stroke=0, fill=1)
+        c.rect(meta_x, y, meta_w * 0.5, row_h, stroke=0, fill=1)
         c.setFillColor(colors.white)
-        c.setFont("Helvetica-Bold", 9)
-        c.drawString(meta_x + 2 * mm, y + full_row_h / 2 - 1.2 * mm, k)
+        _draw_text_layout(
+            c,
+            meta_x + 2 * mm,
+            y,
+            meta_key_w,
+            row_h,
+            meta_key_layouts[i],
+        )
         c.setStrokeColor(colors.black)
         c.setLineWidth(0.4)
-        c.line(meta_x + meta_w * 0.5, y, meta_x + meta_w * 0.5, y + full_row_h)
+        c.line(meta_x + meta_w * 0.5, y, meta_x + meta_w * 0.5, row_top)
         if i < len(meta_rows) - 1:
             c.line(meta_x, y, meta_x + meta_w, y)
         c.setFillColor(colors.black)
-        c.setFont("Helvetica", 9)
-        _draw_truncated(c, meta_x + meta_w * 0.5 + 2 * mm, y + full_row_h / 2 - 1.2 * mm,
-                        str(v), meta_w * 0.5 - 4 * mm, "Helvetica", 9)
+        _draw_text_layout(
+            c,
+            meta_value_x,
+            y,
+            meta_value_w,
+            row_h,
+            meta_value_layouts[i],
+        )
+        row_top = y
 
     # ---------- ITEMS TABLE ----------
-    table_top = body_bot - 6 * mm
+    table_top = min(body_bot, meta_bottom) - 6 * mm
     headers = ["S.NO.", "DESCRIPTION", "QTY", "UNIT", "Unit Price", "Total Excl. VAT", "Unit VAT 5%", "Total Incl. VAT"]
     col_widths = [12 * mm, 56 * mm, 12 * mm, 14 * mm, 20 * mm, 26 * mm, 20 * mm, 26 * mm]
     table_width = sum(col_widths)
+    header_layouts = [
+        _fit_text_layout(c, title, col_widths[i] - 1 * mm, "Helvetica-Bold", 8.5, 7)
+        for i, title in enumerate(headers)
+    ]
+    item_header_h = max(
+        7 * mm,
+        max(_text_height(layout) for layout in header_layouts),
+    )
 
     c.setFillColor(ORANGE)
-    c.rect(L, table_top - 7 * mm, table_width, 7 * mm, stroke=0, fill=1)
+    c.rect(L, table_top - item_header_h, table_width, item_header_h, stroke=0, fill=1)
     c.setFillColor(colors.white)
-    c.setFont("Helvetica-Bold", 8.5)
     x = L
     for i, h in enumerate(headers):
-        c.drawCentredString(x + col_widths[i] / 2, table_top - 4.8 * mm, h)
+        _draw_text_layout(
+            c,
+            x + 0.5 * mm,
+            table_top - item_header_h,
+            col_widths[i] - 1 * mm,
+            item_header_h,
+            header_layouts[i],
+            align="center",
+        )
         x += col_widths[i]
 
     items = invoice.get("items", [])
     min_rows = 12
     base_row_h = 6 * mm
-    line_h = 3.6 * mm
-    desc_w = col_widths[1] - 3 * mm
-
-    item_lines = []
-    for it in items:
-        lines = _wrap_text(c, it.get("description", ""), desc_w, "Helvetica", 9)
-        item_lines.append(lines)
-
-    c.setFont("Helvetica", 9)
-    y = table_top - 7 * mm
-    rendered = 0
+    item_records = []
     for r, it in enumerate(items):
-        lines = item_lines[r]
-        row_h = max(base_row_h, len(lines) * line_h + 2 * mm)
+        qty = float(it.get("qty", 0) or 0)
+        price = float(it.get("unit_price", 0) or 0)
+        vat_pct = float(it.get("vat_percent", 5) or 0)
+        vat_amt = qty * price * (vat_pct / 100)
+        values = [
+            str(r + 1),
+            str(it.get("description", "") or ""),
+            _fmt(qty) if qty else "",
+            str(it.get("unit", "")),
+            _fmt(price) if price else "",
+            _fmt(it.get("total_excl", qty * price)),
+            _fmt(vat_amt),
+            _fmt(it.get("total_incl", qty * price + vat_amt)),
+        ]
+        layouts = []
+        for i, value in enumerate(values):
+            layouts.append(
+                _fit_text_layout(
+                    c,
+                    value,
+                    col_widths[i] - 3 * mm,
+                    "Helvetica",
+                    max_size=9,
+                    min_size=7,
+                    preferred_lines=2 if i == 1 else 1,
+                )
+            )
+        row_h = max(
+            base_row_h,
+            max(_text_height(layout) for layout in layouts),
+        )
+        item_records.append((values, layouts, row_h))
+
+    words_max_w = 95 * mm
+    words_layout = _fit_text_layout(
+        c,
+        invoice.get("amount_words", "ZERO DIRHAMS ONLY"),
+        words_max_w,
+        "Helvetica-Bold",
+        max_size=9.5,
+        min_size=7,
+        preferred_lines=2,
+    )
+    words_title_layout = _fit_text_layout(
+        c, "Net Total in Words:", words_max_w, "Helvetica-Bold", 9.5, 7
+    )
+    words_title_baseline_offset = (
+        pdfmetrics.getAscent(words_title_layout["font"])
+        * words_title_layout["size"]
+        / 1000
+    )
+    words_body_baseline_offset = words_title_baseline_offset + 4 * mm
+    notes_layout = _fit_text_layout(
+        c,
+        invoice.get("notes", ""),
+        words_max_w,
+        "Helvetica",
+        max_size=8.5,
+        min_size=7,
+        preferred_lines=2,
+    )
+    notes_title_layout = _fit_text_layout(
+        c, "Notes:", words_max_w, "Helvetica-Bold", 8.5, 7
+    )
+    tx = L + 100 * mm
+    tw = R - tx
+    discount = float(invoice.get("discount", 0) or 0)
+    total_amount = invoice.get("total")
+    if total_amount is None:
+        total_amount = invoice.get("gross_total", 0)
+    gross_amount = max(float(total_amount or 0) - discount, 0)
+    rows_t = [
+        ("Total (AED)", _fmt(total_amount), False),
+        ("Discount", _fmt(discount), False),
+        ("Gross Total (AED)", _fmt(gross_amount), False),
+        ("VAT 5% (AED)", _fmt(invoice.get("vat_total", 0)), False),
+        ("NET TOTAL (AED)", _fmt(invoice.get("net_total", 0)), True),
+    ]
+    th = 6.5 * mm
+    totals_layouts = []
+    totals_row_heights = []
+    for key, value, _ in rows_t:
+        key_layout = _fit_text_layout(
+            c, key, tw * 0.6 - 4 * mm, "Helvetica-Bold", 9, 7
+        )
+        value_layout = _fit_text_layout(
+            c, value, tw * 0.4 - 4 * mm, "Helvetica-Bold", 9, 7
+        )
+        totals_layouts.append((key_layout, value_layout))
+        totals_row_heights.append(
+            max(th, _text_height(key_layout), _text_height(value_layout))
+        )
+
+    terms_x = L
+    terms_w = words_max_w
+    terms_layout = _fit_text_layout(
+        c,
+        invoice.get("terms", ""),
+        terms_w,
+        "Helvetica",
+        max_size=8,
+        min_size=7,
+        preferred_lines=3,
+    )
+    terms_label_layout = _fit_text_layout(
+        c, "Terms & Conditions:", words_max_w, "Helvetica-Bold", 9, 7
+    )
+    notes_title_baseline_offset = 9 * mm
+    notes_body_baseline_offset = notes_title_baseline_offset + 4 * mm
+    if notes_layout["lines"]:
+        notes_bottom_after_sign_offset = (
+            notes_body_baseline_offset
+            + (len(notes_layout["lines"]) - 1) * _text_line_step(notes_layout)
+            - pdfmetrics.getDescent(notes_layout["font"])
+            * notes_layout["size"]
+            / 1000
+        )
+    else:
+        notes_bottom_after_sign_offset = notes_title_baseline_offset
+    terms_label_baseline_after_sign_offset = (
+        notes_bottom_after_sign_offset
+        + 3 * mm
+        + pdfmetrics.getAscent(terms_label_layout["font"])
+        * terms_label_layout["size"]
+        / 1000
+    )
+    terms_body_baseline_after_sign_offset = (
+        terms_label_baseline_after_sign_offset + 4 * mm
+    )
+    terms_bottom_after_sign_offset = (
+        terms_body_baseline_after_sign_offset
+        + (len(terms_layout["lines"]) - 1) * _text_line_step(terms_layout)
+        - pdfmetrics.getDescent(terms_layout["font"])
+        * terms_layout["size"]
+        / 1000
+        if terms_layout["lines"]
+        else terms_label_baseline_after_sign_offset
+        - pdfmetrics.getDescent(terms_label_layout["font"])
+        * terms_label_layout["size"]
+        / 1000
+    )
+    bank_rows = [
+        ("Bank Name:", settings.get("bank_name", "")),
+        ("Account Title:", settings.get("account_title", "")),
+        ("Account Number:", settings.get("account_number", "")),
+        ("IBAN:", settings.get("iban", "")),
+        ("Currency:", settings.get("currency", "AED")),
+        ("Branch:", settings.get("branch", "")),
+        ("Swift Code:", settings.get("swift_code", "")),
+    ]
+    bank_value_x = L + 30 * mm
+    bank_value_w = tx - bank_value_x - 2 * mm
+    bank_layouts = []
+    bank_row_heights = []
+    for key, value in bank_rows:
+        key_layout = _fit_text_layout(
+            c, key, 28 * mm, "Helvetica-Bold", 8.5, 7
+        )
+        value_layout = _fit_text_layout(
+            c, value, bank_value_w, "Helvetica", 8.5, 7
+        )
+        bank_layouts.append((key_layout, value_layout))
+        bank_row_heights.append(
+            max(4.5 * mm, _text_height(key_layout, 0.25 * mm), _text_height(value_layout, 0.25 * mm))
+        )
+
+    words_bottom_offsets = []
+    for layout, baseline_offset in (
+        (words_title_layout, 0),
+        (words_layout, words_body_baseline_offset),
+    ):
+        if layout["lines"]:
+            words_bottom_offsets.append(
+                baseline_offset
+                + (len(layout["lines"]) - 1) * _text_line_step(layout)
+                - pdfmetrics.getDescent(layout["font"]) * layout["size"] / 1000
+            )
+    words_bottom_offset = max(words_bottom_offsets)
+    first_bank_text_height = max(
+        _text_content_height(layout)
+        for layout in bank_layouts[0]
+        if layout["lines"]
+    )
+    first_bank_top_inset = (
+        bank_row_heights[0] - first_bank_text_height
+    ) / 2
+    bank_offset = max(
+        0,
+        words_bottom_offset
+        + max(0, 5.5 * mm - words_title_baseline_offset)
+        - first_bank_top_inset,
+    )
+    bank_rows_h = sum(bank_row_heights)
+    stamp_h = float(settings.get("stamp_height_mm", 22) or 22) * mm
+    sign_offset = max(
+        bank_offset + bank_rows_h + 3 * mm,
+        sum(totals_row_heights) + stamp_h,
+    )
+    minimum_totals_top = (
+        sign_offset + terms_bottom_after_sign_offset + 12 * mm
+    )
+    item_rows_h = sum(row_h for _, _, row_h in item_records)
+    available_pad_h = max(
+        0,
+        table_top - item_header_h - item_rows_h - 4 * mm - minimum_totals_top,
+    )
+    pad_rows = min(
+        max(0, min_rows - len(item_records)),
+        int(available_pad_h // base_row_h),
+    )
+
+    y = table_top - item_header_h
+    for r, (values, layouts, row_h) in enumerate(item_records):
         y -= row_h
-        rendered += 1
         if r % 2 == 0:
             c.setFillColor(colors.HexColor("#FAFAFA"))
             c.rect(L, y, table_width, row_h, stroke=0, fill=1)
@@ -355,46 +687,25 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
             cx_b += w
             c.line(cx_b, y, cx_b, y + row_h)
 
-        qty = float(it.get("qty", 0) or 0)
-        price = float(it.get("unit_price", 0) or 0)
-        vat_pct = float(it.get("vat_percent", 5) or 0)
-        vat_amt = qty * price * (vat_pct / 100)
-        cells = [
-            str(r + 1),
-            None,
-            _fmt(qty) if qty else "",
-            str(it.get("unit", "")),
-            _fmt(price) if price else "",
-            _fmt(it.get("total_excl", qty * price)),
-            _fmt(vat_amt),
-            _fmt(it.get("total_incl", qty * price + vat_amt)),
-        ]
         c.setFillColor(colors.black)
         cx = L
-        for i, val in enumerate(cells):
-            if i == 1:
-                ldx = cx + 1.5 * mm
-                ldy = y + row_h - 3.2 * mm
-                for ln in lines:
-                    c.drawString(ldx, ldy, ln)
-                    ldy -= line_h
-            else:
-                align = "center" if i in (0, 2, 3) else "right"
-                pad = 1.5 * mm
-                avail_w = col_widths[i] - 2 * pad
-                shown = _truncate_to_width(c, str(val), avail_w, "Helvetica", 9)
-                tx = cx + col_widths[i] - pad if align == "right" else cx + col_widths[i] / 2
-                vy = y + (row_h - 3 * mm) / 2
-                if align == "center":
-                    c.drawCentredString(tx, vy, shown)
-                else:
-                    c.drawRightString(tx, vy, shown)
+        for i, value in enumerate(values):
+            align = "left" if i == 1 else ("center" if i in (0, 2, 3) else "right")
+            pad = 1.5 * mm
+            _draw_text_layout(
+                c,
+                cx + pad,
+                y,
+                col_widths[i] - 2 * pad,
+                row_h,
+                layouts[i],
+                align=align,
+            )
             cx += col_widths[i]
 
-    pad_rows = max(0, min_rows - rendered)
     for k in range(pad_rows):
         y -= base_row_h
-        if (rendered + k) % 2 == 0:
+        if (len(item_records) + k) % 2 == 0:
             c.setFillColor(colors.HexColor("#FAFAFA"))
             c.rect(L, y, table_width, base_row_h, stroke=0, fill=1)
         c.setStrokeColor(colors.black)
@@ -407,87 +718,73 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
 
     # ---------- TOTALS ----------
     totals_top = y - 4 * mm
-    c.setFont("Helvetica-Bold", 9.5)
+    if totals_top < minimum_totals_top:
+        raise ValueError(
+            "Notes and T&C do not fit in the available one-page invoice layout."
+        )
     c.setFillColor(colors.black)
-    c.drawString(L, totals_top, "Net Total in Words:")
-    words_max_w = 95 * mm
-    words_text = invoice.get("amount_words", "ZERO DIRHAMS ONLY")
-    c.setFont("Helvetica-Bold", 9.5)
-    parts = words_text.split(" ")
-    lines, cur = [], ""
-    for w in parts:
-        trial = (cur + " " + w).strip()
-        if c.stringWidth(trial, "Helvetica-Bold", 9.5) <= words_max_w:
-            cur = trial
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    for li, line in enumerate(lines[:2]):
-        c.drawString(L, totals_top - 5 * mm - li * 4.5 * mm, line)
+    _draw_text_block(
+        c,
+        L,
+        totals_top - words_title_baseline_offset,
+        95 * mm,
+        words_title_layout,
+    )
+    _draw_text_block(
+        c, L, totals_top - words_body_baseline_offset, 95 * mm, words_layout
+    )
 
-    tx = L + 100 * mm
-    tw = R - tx
-    discount = float(invoice.get("discount", 0) or 0)
-    total_amount = invoice.get("total")
-    if total_amount is None:
-        total_amount = invoice.get("gross_total", 0)
-    gross_amount = max(float(total_amount or 0) - discount, 0)
-
-    rows_t = [
-        ("Total (AED)", _fmt(total_amount), False),
-        ("Discount", _fmt(discount), False),
-        ("Gross Total (AED)", _fmt(gross_amount), False),
-        ("VAT 5% (AED)", _fmt(invoice.get("vat_total", 0)), False),
-        ("NET TOTAL (AED)", _fmt(invoice.get("net_total", 0)), True),
-    ]
-    th = 6.5 * mm
+    totals_bottom = totals_top
     for i, (k, v, hl) in enumerate(rows_t):
-        ty = totals_top - i * th - 2 * mm
+        row_h = totals_row_heights[i]
+        ty = totals_bottom
         if hl:
             c.setFillColor(ORANGE)
         else:
             c.setFillColor(colors.HexColor("#E5E7EB"))
-        c.rect(tx, ty - th, tw * 0.6, th, stroke=1, fill=1)
+        c.rect(tx, ty - row_h, tw * 0.6, row_h, stroke=1, fill=1)
         c.setFillColor(colors.white if hl else colors.black)
-        c.setFont("Helvetica-Bold", 9)
-        c.drawString(tx + 2 * mm, ty - th + 2.2 * mm, k)
+        _draw_text_layout(
+            c,
+            tx + 2 * mm,
+            ty - row_h,
+            tw * 0.6 - 4 * mm,
+            row_h,
+            totals_layouts[i][0],
+        )
         c.setFillColor(colors.white)
         c.setStrokeColor(colors.black)
-        c.rect(tx + tw * 0.6, ty - th, tw * 0.4, th, stroke=1, fill=1)
+        c.rect(tx + tw * 0.6, ty - row_h, tw * 0.4, row_h, stroke=1, fill=1)
         c.setFillColor(colors.black)
-        c.setFont("Helvetica-Bold", 9)
-        c.drawRightString(tx + tw - 2 * mm, ty - th + 2.2 * mm, v)
+        _draw_text_layout(
+            c,
+            tx + tw * 0.6 + 2 * mm,
+            ty - row_h,
+            tw * 0.4 - 4 * mm,
+            row_h,
+            totals_layouts[i][1],
+            align="right",
+        )
+        totals_bottom -= row_h
 
     # ---------- BANK DETAILS ----------
-    bank_top = totals_top - 14 * mm
-    bank_rows = [
-        ("Bank Name:", settings.get("bank_name", "")),
-        ("Account Title:", settings.get("account_title", "")),
-        ("Account Number:", settings.get("account_number", "")),
-        ("IBAN:", settings.get("iban", "")),
-        ("Currency:", settings.get("currency", "AED")),
-        ("Branch:", settings.get("branch", "")),
-        ("Swift Code:", settings.get("swift_code", "")),
-    ]
+    bank_top = totals_top - bank_offset
+    bank_row_top = bank_top
     c.setFillColor(colors.black)
-    for i, (k, v) in enumerate(bank_rows):
-        by_ = bank_top - i * 4.5 * mm
-        c.setFont("Helvetica-Bold", 8.5)
-        c.drawString(L, by_, k)
-        c.setFont("Helvetica", 8.5)
-        c.drawString(L + 30 * mm, by_, str(v))
+    for i, (key_layout, value_layout) in enumerate(bank_layouts):
+        row_h = bank_row_heights[i]
+        row_y = bank_row_top - row_h
+        _draw_text_layout(
+            c, L, row_y, 28 * mm, row_h, key_layout
+        )
+        _draw_text_layout(
+            c, bank_value_x, row_y, bank_value_w, row_h, value_layout
+        )
+        bank_row_top = row_y
 
-    sign_y = bank_top - 38 * mm
+    sign_y = totals_top - sign_offset
     c.setFont("Helvetica-Bold", 9)
     c.drawString(L, sign_y, "RECEIVER'S SIGN: ____________________________________")
-    c.setFont("Helvetica-Bold", 9)
-    c.drawString(L, sign_y - 10 * mm, "T&C Applied:")
-    if invoice.get("terms"):
-        c.setFont("Helvetica", 8)
-        c.drawString(L + 22 * mm, sign_y - 10 * mm, invoice.get("terms", "")[:90])
 
     c.setFont("Helvetica-Oblique", 9)
     c.setFillColor(colors.grey)
@@ -500,7 +797,7 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         if stamp_file:
             si = ImageReader(stamp_file)
             sw, sh = si.getSize()
-            target_h = float(settings.get("stamp_height_mm", 22) or 22) * mm
+            target_h = stamp_h
             target_w = target_h * (sw / sh)
             c.drawImage(si, R - 58 * mm, sign_y - 2 * mm, width=target_w, height=target_h,
                         mask='auto', preserveAspectRatio=True)
@@ -514,6 +811,24 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
     except Exception as e:
         print("PDF image error:", repr(e))
         pass
+
+    c.setFillColor(colors.black)
+    if notes_layout["lines"]:
+        _draw_text_block(
+            c, L, sign_y - notes_title_baseline_offset, 95 * mm, notes_title_layout
+        )
+        _draw_text_block(
+            c, L, sign_y - notes_body_baseline_offset, 95 * mm, notes_layout
+        )
+    terms_label_baseline = sign_y - terms_label_baseline_after_sign_offset
+    _draw_text_block(c, L, terms_label_baseline, words_max_w, terms_label_layout)
+    _draw_text_block(
+        c,
+        terms_x,
+        sign_y - terms_body_baseline_after_sign_offset,
+        terms_w,
+        terms_layout,
+    )
 
     c.setFont("Helvetica", 7)
     c.setFillColor(colors.grey)
