@@ -24,6 +24,8 @@ class RecordingCanvas:
         self.text_calls = []
         self.rect_calls = []
         self.font = ("Helvetica", 12)
+        self.page_index = 1
+        self.page_count = 0
 
     def setFont(self, name, size, *args, **kwargs):
         self.font = (name, size)
@@ -31,9 +33,34 @@ class RecordingCanvas:
 
     def drawString(self, x, y, text, *args, **kwargs):
         self.text_calls.append(
-            {"x": x, "y": y, "text": str(text), "font": self.font[0], "size": self.font[1]}
+            {
+                "x": x,
+                "y": y,
+                "text": str(text),
+                "font": self.font[0],
+                "size": self.font[1],
+                "page": self.page_index,
+            }
         )
         return self.inner.drawString(x, y, text, *args, **kwargs)
+
+    def drawRightString(self, x, y, text, *args, **kwargs):
+        self.text_calls.append(
+            {
+                "x": x,
+                "y": y,
+                "text": str(text),
+                "font": self.font[0],
+                "size": self.font[1],
+                "page": self.page_index,
+            }
+        )
+        return self.inner.drawRightString(x, y, text, *args, **kwargs)
+
+    def showPage(self):
+        self.page_count += 1
+        self.page_index += 1
+        return self.inner.showPage()
 
     def rect(self, x, y, width, height, *args, **kwargs):
         self.rect_calls.append((x, y, width, height))
@@ -504,6 +531,7 @@ def test_short_notes_and_terms_follow_signature(monkeypatch):
         monkeypatch, invoice, {"bank_name": "Local Test Bank"}
     )
     assert len(pdf) > 500
+    assert recorder.page_count == 1
 
     bank_name = next(
         call for call in recorder.text_calls if call["text"] == "Bank Name:"
@@ -532,11 +560,66 @@ def test_short_notes_and_terms_follow_signature(monkeypatch):
     ) * terms_label["size"] / 1000 >= 8 * mm
 
 
-def test_bottom_sections_raise_if_they_cannot_fit_one_page():
+def test_long_notes_and_terms_continue_across_pages_without_losing_text(monkeypatch):
+    notes = "Long note content " * 2000
+    terms = "Long terms content " * 2000
     invoice = {
-        "notes": "Long note content " * 2000,
-        "terms": "Long terms content " * 2000,
+        "notes": notes,
+        "terms": terms,
         "items": [],
     }
-    with pytest.raises(ValueError, match="do not fit in the available one-page"):
-        pdf_generator.build_invoice_pdf(invoice, {})
+    pdf, recorder = build_recorded_pdf(monkeypatch, invoice)
+
+    assert len(pdf) > 500
+    assert recorder.page_count > 1
+    assert any(
+        call["text"] == f"Page {recorder.page_count} of {recorder.page_count}"
+        for call in recorder.text_calls
+    )
+
+    notes_layout = layout_for(
+        recorder, notes, 95 * mm, max_size=8.5, preferred_lines=2
+    )
+    terms_layout = layout_for(
+        recorder, terms, 95 * mm, max_size=8, min_size=7, preferred_lines=3
+    )
+    note_calls = [
+        call for call in recorder.text_calls if call["text"] in notes_layout["lines"]
+    ]
+    terms_calls = [
+        call for call in recorder.text_calls if call["text"] in terms_layout["lines"]
+    ]
+    assert normalized("".join(call["text"] for call in note_calls)) == normalized(notes)
+    assert normalized("".join(call["text"] for call in terms_calls)) == normalized(terms)
+    assert {call["page"] for call in note_calls + terms_calls} - {1}
+
+
+@pytest.mark.parametrize("long_section", ["notes", "terms"])
+def test_each_bottom_section_can_overflow_independently(monkeypatch, long_section):
+    long_text = f"Long {long_section} content " * 1200
+    invoice = {
+        "notes": long_text if long_section == "notes" else "Short note.",
+        "terms": long_text if long_section == "terms" else "Short terms.",
+        "items": [],
+    }
+    pdf, recorder = build_recorded_pdf(monkeypatch, invoice)
+
+    assert len(pdf) > 500
+    assert recorder.page_count > 1
+    long_layout = layout_for(
+        recorder,
+        long_text,
+        95 * mm,
+        max_size=8.5 if long_section == "notes" else 8,
+        min_size=7,
+        preferred_lines=2 if long_section == "notes" else 3,
+    )
+    rendered_lines = [
+        call
+        for call in recorder.text_calls
+        if call["text"] in long_layout["lines"]
+    ]
+    assert normalized("".join(call["text"] for call in rendered_lines)) == normalized(
+        long_text
+    )
+    assert any(call["page"] > 1 for call in rendered_lines)

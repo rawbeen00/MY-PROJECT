@@ -164,6 +164,37 @@ def _draw_text_block(c, x: float, first_baseline: float, width: float, layout: d
     )
 
 
+def _continuation_pages(notes_layout: dict, terms_layout: dict, page_height: float):
+    """Lay out overflowing notes and terms on continuation pages."""
+    left = 12 * mm
+    top = page_height - 18 * mm
+    bottom = 16 * mm
+    sections = []
+    if notes_layout["lines"]:
+        sections.append(("Notes:", notes_layout, "Helvetica-Bold", 8.5))
+    if terms_layout["lines"]:
+        sections.append(("Terms & Conditions:", terms_layout, "Helvetica-Bold", 9))
+
+    pages = [[]]
+    y = top
+    for label, layout, label_font, label_size in sections:
+        label_leading = label_size * 1.2
+        body_leading = _text_line_step(layout)
+        if y - label_leading - 2 * mm - body_leading < bottom:
+            pages.append([])
+            y = top
+        pages[-1].append((left, y, label, label_font, label_size))
+        y -= label_leading + 2 * mm
+        for line in layout["lines"]:
+            if y < bottom:
+                pages.append([])
+                y = top
+            pages[-1].append((left, y, line, layout["font"], layout["size"]))
+            y -= body_leading
+        y -= 4 * mm
+    return pages
+
+
 def _draw_logo(c: canvas.Canvas, x: float, y: float, w: float = 40 * mm) -> None:
     """Draw an SVG-like Ansary Furniture roof logo using primitives."""
     c.setFillColor(colors.black)
@@ -660,10 +691,11 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         bank_offset + bank_rows_h + 3 * mm,
         sum(totals_row_heights) + stamp_h,
     )
-    minimum_totals_top = (
+    one_page_minimum_totals_top = (
         sign_offset + terms_bottom_after_sign_offset + 12 * mm
     )
     item_rows_h = sum(row_h for _, _, row_h in item_records)
+    minimum_totals_top = one_page_minimum_totals_top
     available_pad_h = max(
         0,
         table_top - item_header_h - item_rows_h - 4 * mm - minimum_totals_top,
@@ -718,10 +750,14 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
 
     # ---------- TOTALS ----------
     totals_top = y - 4 * mm
+    has_bottom_content = bool(notes_layout["lines"] or terms_layout["lines"])
+    continue_bottom_sections = (
+        has_bottom_content and totals_top < one_page_minimum_totals_top
+    )
+    if continue_bottom_sections:
+        minimum_totals_top = sign_offset + 12 * mm
     if totals_top < minimum_totals_top:
-        raise ValueError(
-            "Notes and T&C do not fit in the available one-page invoice layout."
-        )
+        raise ValueError("Invoice details do not fit in the available page layout.")
     c.setFillColor(colors.black)
     _draw_text_block(
         c,
@@ -813,27 +849,44 @@ def build_invoice_pdf(invoice: dict, settings: dict) -> bytes:
         pass
 
     c.setFillColor(colors.black)
-    if notes_layout["lines"]:
+    if notes_layout["lines"] and not continue_bottom_sections:
         _draw_text_block(
             c, L, sign_y - notes_title_baseline_offset, 95 * mm, notes_title_layout
         )
         _draw_text_block(
             c, L, sign_y - notes_body_baseline_offset, 95 * mm, notes_layout
         )
-    terms_label_baseline = sign_y - terms_label_baseline_after_sign_offset
-    _draw_text_block(c, L, terms_label_baseline, words_max_w, terms_label_layout)
-    _draw_text_block(
-        c,
-        terms_x,
-        sign_y - terms_body_baseline_after_sign_offset,
-        terms_w,
-        terms_layout,
+    if not continue_bottom_sections:
+        terms_label_baseline = sign_y - terms_label_baseline_after_sign_offset
+        _draw_text_block(c, L, terms_label_baseline, words_max_w, terms_label_layout)
+        _draw_text_block(
+            c,
+            terms_x,
+            sign_y - terms_body_baseline_after_sign_offset,
+            terms_w,
+            terms_layout,
+        )
+    continuation_pages = (
+        _continuation_pages(notes_layout, terms_layout, height)
+        if continue_bottom_sections
+        else []
     )
+    total_pages = 1 + len(continuation_pages)
 
     c.setFont("Helvetica", 7)
     c.setFillColor(colors.grey)
-    c.drawRightString(R, 8 * mm, "Page 1 of 1")
-
+    c.drawRightString(R, 8 * mm, f"Page 1 of {total_pages}")
     c.showPage()
+
+    for page_number, page_lines in enumerate(continuation_pages, start=2):
+        c.setFillColor(colors.black)
+        for x, line_y, text, font, size in page_lines:
+            c.setFont(font, size)
+            c.drawString(x, line_y, text)
+        c.setFont("Helvetica", 7)
+        c.setFillColor(colors.grey)
+        c.drawRightString(R, 8 * mm, f"Page {page_number} of {total_pages}")
+        c.showPage()
+
     c.save()
     return buf.getvalue()
